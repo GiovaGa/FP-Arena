@@ -1,274 +1,326 @@
-# Plan: compile-time custom (E, M) storage floats (v1)
+# Plan: block floating point (BFP) storage in FP-Arena
 
-Floats with a custom exponent width `E` and mantissa width `M`, chosen at compile time (C++ template). They are
-**storage only**: a value is always converted to a native type (`float`/`double`) before any computation.
+Block exponent storage: a block of `B` consecutive array elements shares one exponent, and each element stores
+only a signed integer significand. Like the v1 per-element `(E, M)` storage floats (see `git show
+storage-float-plan:plan.md`), BFP is **storage only**: values are decoded to `float64` before any computation.
 
-## Decisions (from review)
+## 0. Current architecture (what BFP builds on)
 
-- No subnormals, no inf, no NaN, no overflow handling in v1 (details of what happens instead in §2.2).
-- The storage size is the smallest unsigned integer that fits the bits (`uint8/16/32/64_t`). No packed or custom widths.
-- A sign bit is present by default. It stays a C++ template parameter (`bool Signed = true`) so it can be removed later.
-- Pinning a storage float **without `storage_only=True` is an error**.
-- Names follow `sfloat_e5m2`. They are separate types and **never alias DaCe's own** `dace.bfloat16` /
-  `dace.float8_*`, so the two implementations of the same precision can be compared for performance.
+- **Format + numpy reference**: `fp_arena/storage.py` — `StorageFormat(e, m, signed)` (L36-154), key regex
+  `^e(\d+)m(\d+)(u?)$` (L28), `parse`/`is_key` (L130-143), integer-only `encode` (L157), `decode` (L189),
+  `quantize` (L205).
+- **C++ codec**: `fp_arena/runtime/include/fp_arena/storage_float.h` — `fp_arena::storage_float<E,M,Signed>`
+  (uint struct), implicit encode ctors (L125-128), explicit-only conversions out (L131-138); IEEE bit helpers
+  `detail::ieee_layout/ieee_to_bits/ieee_from_bits` (L50-84; memcpy-based, host/device, fast-math-exact).
+- **Typeclass**: `fp_arena/dtypes.py` — `StorageFloat(typeclass)` (L129-187), `type` = numpy uint, `ctype` = the
+  template. `setattr(dace, typename)` makes a Python tasklet's `dace.sfloat_e5m2(x)` lower to the C++ functional
+  cast (DaCe `codegen/targets/cpp.py` L1815-1818; `dace.<T>(a, b)` lowers to `ctype(a, b)` too).
+  `to_json`/`from_json`/`__reduce__`, cached factory `storage_float()` (L190-197); `register()` (L215-238) adds
+  `"StorageFloat"` to `dace.serialize._DACE_SERIALIZE_TYPES`; `_teach_dace_storage()` (L291-323) patches
+  `result_type_of` to the compute type and the Fill literal.
+- **Environment / header attach**: `fp_arena/environments.py` `FPArenaStorage` (L51-72);
+  `fp_arena/extensions.py` substring markers (L37-44) attach the header on `"fp_arena::storage_float"`. Storage
+  floats are not in `PRECISE_MATH_ENVIRONMENTS`, so fast-math stays on.
+- **Retyping pass**: `fp_arena/transformations/change_and_propagate_fp_types.py`
+  - `_is_fp` (L55); `_promote` StorageFloat rule (L80-86); union-find classes across NestedSDFG boundaries and
+    views (L129-234); `_states_in_order` visits `ConditionalBlock` branches (L112-122).
+  - `storage_only` skips inference and applies pins only (L1511-1512), then:
+    `_check_storage_only` (L540-571) rejects library nodes, pointer (bulk) tasklets, WCR, NestedSDFG symbol
+    mappings touching retyped data; `_cast_control_flow_reads` (L610-638) wraps interstate/branch reads;
+    `_homogenize_tasklet_dtypes` (L688-731) isolates every conversion in a scalar cast tasklet
+    `_out = dace.<T>(_in)` via `_cast_tasklet` (L459-487), `_cast_before` (L641), `_cast_after` (L663);
+    `_insert_edge_casts` (L739-877) handles map-boundary and AccessNode→AccessNode copies (`cast_copy_map_*`).
+  - `preserve_interface` turns a pinned argument into a transient `fp_casted_<name>_<T>` (L1581-1645): a
+    `copy_in` state (fusion barrier) fills it with an elementwise `cast_map_<orig>_to_<casted>`
+    (`_add_copy_map`, L881-962) — a **whole-array write** — and `copy_out` copies written arrays back.
+  - So every encode and decode is already an isolated, recognisable cast tasklet. BFP lowering hooks there.
+- **Search / experiment layer**:
+  - `fp_arena/search/registry.py` resolves `e<E>m<M>[u]` keys (L26-61).
+  - `fp_arena/search/retarget.py`: `apply_precision` (L127-153) calls the pass with `storage_only`;
+    `apply_target` (L240-271) does GPU offload → `VectorizeGPU` if `HAS_VECTORIZATION` (L17-24) → block size.
+  - `fp_arena/search/runner.py` L270-288: `build_candidate_sdfg` = precision → target → compile.
+  - `fp_arena/search/timers.py` L29-44: states with a `cast_map_*` map count as `cast_in`/`cast_out`.
+  - `fp_arena/search/knobs.py`: `_bits` (L116-122) orders ladder rungs; storage keys are excluded from the
+    constants knob (L210). `search.py` L602 still uses `_BITS.get(..., 64)`, so storage keys score 0 bits
+    saved — an existing gap.
+  - `examples/experiment_storage_formats.py`: pins every float input in `experiment.inputs` (L255-257) with
+    `storage_only=True`; per-point failures recorded as `failed:` rows (L108-111, L151-153); `_format_arg`
+    (L77-85) accepts any `e<E>m<M>`; one `run_error` per point (L140-154).
+- **Access patterns that matter**: heat3d — `A`, `B` read+written every step, only the interior `[1:-1]`
+  written; vadv — `utens_stage` read+written; hdiff — read-only inputs; CloudSC — `[klev, klon]` arrays with
+  `klon` contiguous, one GPU thread per column (`offload_cloudsc_to_gpu.py`), `gpu_vectorize=False`; most pinned
+  inputs read-only (`plude` probably INOUT — verify).
+- **DaCe GPU codegen** (`dace/codegen/targets/cuda.py` L3829-3884): last map param → `threadIdx.x`; a bounds
+  guard `param < max+1` is emitted when the range is not a multiple of the block size. `int_floor`/`int_ceil`
+  exist for host and device (`dace/runtime/include/dace/math.h` L110-129). `add_memlet_path` creates scope
+  connectors automatically (`dace/sdfg/state.py` L2782ff). Vectorization config:
+  `dace/transformation/passes/vectorization/config.py`.
 
-## 1. Repo facts the design relies on
+## 1. Format design
 
-- FP-Arena compiles nothing at install time. All C++ is header-only (`fp_arena/runtime/include/fp_arena/`), and DaCe
-  compiles it as part of the generated SDFG code. So DaCe acts as the JIT for the template.
-- `fp_arena/dtypes.py::mpfr(precision)` is already a parametric typeclass that emits `dace::mpfr<P>` and registers
-  itself as `dace.mpfr<P>`. The new type copies this pattern.
-- A Python tasklet's `dace.<name>(x)` is rewritten to `<ctype>(x)` (`dace/codegen/targets/cpp.py`, `visit_Attribute`),
-  so `to_string()` must be an identifier set on `dace`. The storage-only pass emits exactly these casts
-  (`_cast_tasklet`, `_out = dace.<T>(_in)`).
-- Typeclass `__eq__`/`__hash__` are keyed on `ctype` (and `type`), so each (E, M, Signed) needs a distinct ctype. It
-  already has one.
-- `typeclass.__call__` is `self.type(*args)`; with a uint backing, `np.uint8(1.5)` would silently be wrong, so it must
-  be overridden.
-- Fill: the expansions import `cpp_literal` / `python_literal` / `byte_pattern` **by name**. Only
-  `fill.common.numpy_scalar` can be patched effectively (as `_teach_dace_mpfr` does).
-- `extensions.py` attaches environments by substring match (`"fp_arena::"` → `FPArenaSR`). Any match also strips
-  fast-math at compile time.
-- With `preserve_interface=True` (default), the caller keeps passing float64 arrays. Only internal transients
-  `fp_casted_<name>_<to_string()>` take the storage type, so the main experiment flow needs no numpy-side encoding.
-- Local toolchain note: system g++ is 7.5; tests run with spack clang 22 (`CXX`/`CC`, plus `LD_LIBRARY_PATH` for
-  `libomp.so`). The baseline storage-only tests pass this way. (`pytest` was installed into
-  `../.venv` while checking the baseline.)
+**Key** `b<B>e<E>m<M>`, e.g. `b32e8m7` → type name `bfp_b32e8m7`, C++ `fp_arena::block_float<32, 8, 7>`.
 
-## 2. C++: `fp_arena/runtime/include/fp_arena/storage_float.h`
+- `B`: block length, power of two, 2..64 (default 32: warp size, MX block size).
+- `E`: shared-exponent width, 1..10 (same bound as `StorageFormat`), bias `2^(E-1)-1`, stored as `uint8`
+  (E ≤ 8) or `uint16`.
+- `M`: per-element magnitude bits. Element = two's-complement integer of `M+1` bits (`int8` for M ≤ 7, `int16`
+  ≤ 15, `int32` ≤ 31, `int64` ≤ 52). Explicit leading bit, no hidden bit.
+- With E=8, `b32e8m7` is MXINT8 (E8M0 scale + INT8 elements, fixed point 1.6).
+- Cost: `M+1 + E/B` bits per element (`b32e8m7` = 8.25).
+- Note: `M` means something different than in `e<E>m<M>` (open question 1).
 
-### 2.1 Interface
+**Element value**: `q · 2^(ê − (M−1))`, `ê = f − bias`. Decode = int→float conversion × a power of two built
+from bits (exact in double). Always decodes to double: `compute_typeclass = float64`.
 
-```cpp
-namespace fp_arena {
-template <int E, int M, bool Signed = true>
-struct storage_float {
-    static constexpr int exponent_bits = E, mantissa_bits = M, total_bits = E + M + (Signed ? 1 : 0);
-    static constexpr int bias = (1 << (E - 1)) - 1;
-    using storage_type = detail::uint_for_bits<total_bits>;     // smallest uint8/16/32/64_t
-    using compute_type = detail::compute_type_for<E, M>;        // float if every value is a normal float, else double
+**Shared exponent (on write)**: `amax` = integer max of `bits(x) & ~sign` over the block (positive-IEEE ordering
+trick already in `storage_float.h` L104-106; fast-math-safe, vectorises). `ê = floor(log2 amax)` from the
+exponent field, clamped to `[−bias, 2^E−1−bias]`. All-zero blocks and blocks with `amax` below the smallest
+scale get `ê_min`; small values become small integers (gradual underflow for free). Double subnormals → `ê_min`.
 
-    storage_type bits;
+**Element encode**: `q = RNE(x · 2^(M−1−ê))` on the integer mantissa (shift + round-half-even on dropped bits;
+integer-only, bit-exact vs. numpy). Clamp to `±(2^M − 1)` (symmetric; `−2^M` unused). When the block max rounds
+up to `2^M` it clamps (MX behaviour: error ≤ 1 ulp, deterministic, single pass). Alternative: bump the exponent
+and re-round (open question 2).
 
-    storage_float() = default;                                  // trivial
-    FP_ARENA_HD storage_float(double v);                        // one correct RNE rounding
-    FP_ARENA_HD storage_float(float v);                         // float path if compute_type is float, else via double (exact)
-    template <class I, std::enable_if_t<std::is_integral_v<I>, int> = 0>
-    FP_ARENA_HD storage_float(I v);                             // any integer type, via double (no int/long/size_t ambiguity)
+**Specials (v1, consistent with StorageFloat)**: no inf/NaN; inf/NaN inputs count as `amax = max` and saturate
+to `±(2^M−1)` at `ê_max`; −0 → +0. Option: reserve exponent field `2^E−1` as a NaN block, as E8M0 does (open
+question 3).
 
-    FP_ARENA_HD explicit operator float() const;                // exact if compute_type is float, else (float)to_double()
-    FP_ARENA_HD explicit operator double() const;               // always exact
-    FP_ARENA_HD double to_double() const;
-    static FP_ARENA_HD storage_float from_bits(storage_type b);
-};
-}
+**Block shape**: 1D along the stride-1 dimension (from `desc.strides`), aligned to index 0 of the whole array
+(not of a subset). The last block may be partial; exponent count `int_ceil(N, B)`. 2D tiles rejected in v1:
+GPU warps and the vectorizer both work along the contiguous dimension, and tiles complicate the exponent index.
+
+**Exponent storage: separate array, not interleaved.** `<arr>_bexp` has the same shape except the contiguous
+dimension, which is `int_ceil(N, B)`. The mantissa array keeps its exact shape and indexing, so memlets,
+coalescing and the vectorizer are unchanged. On GPU a warp reading 32 consecutive elements loads one exponent
+byte (L1 broadcast). Interleaving (33-byte struct per B=32 int8 block) breaks `A[j]` indexing (becomes
+`blk[j/B].q[j%B]`) and alignment. Padding the mantissa array to a multiple of B is a later optimisation for
+unmasked vector tails.
+
+**C++ types**:
+- `bfp_mantissa<B,E,M>`: holds the integer, **no conversions** — any unlowered access is a compile error (same
+  safety idea as `storage_float`).
+- `block_float<B,E,M>`: format traits + static `decode(q, f)`, `block_exponent(const F*, n)`,
+  `encode_elem(x, f)`, `encode_block(const F*, n, q*, f*)`, `decode_block(...)`.
+- Device-only `warp_block_exponent(x)`: `__shfl_xor_sync` max over log2(B) steps, or `__reduce_max_sync` for
+  B=32.
+- `bfp_element<B,E,M>(q, f)` with `explicit operator double/float`, so Python tasklets decode as
+  `_out = dace.float64(dace.bfpe_b32e8m7(_in, _exp))`, reusing the existing `dace.<T>(...)` lowering.
+
+## 2. Writes (the hard part)
+
+A single-element store cannot be encoded alone: the block exponent depends on all B elements. After the
+storage-only pass every write into a BFP container X is a cast tasklet `_out = dace.bfp_…(_in)` whose output
+path leads to X. Each site is classified:
+
+| Class | Pattern | Handling | Phase |
+|---|---|---|---|
+| **W0 whole-array write** | `copy_in` `cast_map_<orig>_to_fp_casted_…` from `_add_copy_map` | Replace with a block-encode map over `(…, jb)`: CPP tasklet with pointer input `orig[…, jb*B : min(N,(jb+1)*B)]` and outputs `X[…]`, `X_bexp[…, jb]`. Keep the `cast_map_` prefix so timers count it as `cast_in`. | 1 |
+| **W1 block-tiled write (CPU)** | Map writes `X[…, j]`, `j` a map param over `[a:b]` with `a % B == 0`, end aligned or `= N`, unconditional, sole writer of X in the scope. Also the common CPU case where the contiguous loop is sequential within each parallel iteration (threads own whole rows). | Strip-mine `j` by B (aligned at 0); inner lanes write a local `X_blk[B]` (register, compute type); a block-encode tasklet writes the block + exponent. Parallel over blocks → no races. | 3 |
+| **W2 warp-cooperative write (GPU)** | After offload: GPU map x param is the contiguous index with offset ≡ 0 mod B, `gpu_block_size[0] % 32 == 0`, B divides 32, unconditional write, no bounds guard (extent multiple of block size or lanes padded), no vectorization. | Cast tasklet becomes CUDA code: lane exponent → shuffle-max over B lanes → encode with shared `ê`; lane `% B == 0` writes the exponent. One warp owns each block → no races. Extension: widen the map range to block boundaries; out-of-range lanes reload and re-encode their old value (makes heat3d's interior `[1:N-1]` legal). | 3 |
+| **W3 staging (general fallback)** | Any other non-WCR write: partial/unaligned subsets, data-dependent indices, conditional writes, nested-SDFG writes. | See below. | 2 |
+| **W4 scalar read-modify-write** | Store in purely sequential code (no parallel scope over the contiguous dim). | Decode block, insert, re-encode; O(B) per store. Optional, low priority. | later |
+| **Rejected** | WCR into X (already rejected, `_check_storage_only` L558); bulk/pointer tasklets and library nodes (already rejected); per-element encode in a parallel map without W1/W2 legality. | Error, or fallback policy. | |
+
+**W3 staging**, per state S that writes X:
+1. Add transient `X_stage` in the compute type (full shape, or bounding box of the writes).
+2. Redirect each encode cast tasklet's output path and access node to `X_stage`; the cast becomes an fp64
+   identity.
+3. Read-after-write inside S: access nodes of X with in-edges, and their readers, are renamed to `X_stage` and
+   their decode casts dropped. Reads of the old X earlier in S still decode from X.
+4. Hull = union of propagated outer write subsets of X in S, widened to block boundaries (whole array if not
+   analysable).
+5. If the hull exceeds the written subset (partial block), add a decode map over the hull into `X_stage` in a
+   state before S (read-modify-write).
+6. Add a state after S with an encode map over the hull blocks (`X_stage` → `X`, `X_bexp`), labelled
+   `bfp_encode_map_*` (not `cast_map_*`) so it counts as kernel time.
+7. Merge consecutive writer states with no read of X in between.
+
+Semantics: every block write re-quantizes the whole block. Unwritten lanes are re-rounded only if the shared
+exponent grows (re-encoding with the same `ê` is idempotent). In time loops like heat3d boundary lanes can drift
+over many steps (open question 5).
+
+**GPU races**: per-element direct encode in a parallel kernel races — two warps write the same `X_bexp[jb]`,
+lanes encode with inconsistent exponents. `atomicMax` on the exponent doesn't fix it (lanes that already encoded
+used a stale exponent; would need a second kernel). Race-free options are only staging (elementwise fp64 writes,
+then one thread/warp per block), W2 warp ownership, and W1 block-parallel maps. On CPU OpenMP, false sharing on
+`X_bexp` cache lines is a performance concern only. Debug builds can assert `__activemask() == 0xffffffff` in
+W2 tasklets.
+
+**Reads** are always legal: decode cast + exponent memlet. For a cast tasklet with `_in` from X, add `_exp` with
+the memlet derived from `_in` by replacing the contiguous index `x` with `x // B` (range `[a:b]` →
+`[a//B : (b−1)//B + 1]`), routed with `add_memlet_path` from an `X_bexp` access node through the same map
+entries. Propagation of `int_floor` may fall back to a conservative range — correct, and the exponent array is
+tiny.
+
+**Legality check** `block_float_legality(sdfg, name, fmt) -> ok | reason`, run before the pass. Rejects:
+- arrays with no stride-1 dimension, scalars, single-element arrays;
+- non-trivial views of X;
+- X read in interstate/branch conditions or assignments (would need `X_bexp[i//B]` in interstate expressions;
+  deferred);
+- NestedSDFG boundaries where the passed contiguous range is neither full nor collapsed to size 1, nor provably
+  starts at `≡ 0 mod B` (sympy check);
+- `preserve_interface=False` (caller would have to pass the exponent array);
+- Phase 1 only: any write other than W0;
+- Phase 3: GPU vectorization.
+
+Fallback policy `on_illegal = "raise" | "skip" | "storage_float:<key>"`; `skip` leaves the array unpinned and
+records it.
+
+## 3. Changes, file by file
+
+1. **`fp_arena/storage.py`**: frozen `BlockFormat(b, e, m)` with `bias`, `mantissa_dtype`, `exponent_dtype`,
+   `bits_per_element`, `key`, `name`, `ctype`, `parse`/`is_key` (regex `^b(\d+)e(\d+)m(\d+)$`).
+   `block_encode(x, fmt, axis=-1) -> (q, f)`, `block_decode(q, f, fmt, axis, dtype)`, `block_quantize` —
+   integer-only, vectorised, tail block padded internally. Optional `parse_storage_key(key) -> StorageFormat |
+   BlockFormat`.
+2. **`fp_arena/runtime/include/fp_arena/block_float.h`** (new): the types from §1. Move `detail::ieee_*` to
+   `fp_arena/detail/ieee.h`, included by both headers. Everything `FP_ARENA_HD`; warp helpers under
+   `__CUDACC__`. `static_assert`s on B, E, M.
+3. **`fp_arena/dtypes.py`**: mixin `StorageOnly` with `compute_typeclass` (`StorageFloat` inherits it).
+   `BlockFloat(typeclass, StorageOnly)`: `type` = numpy int, `ctype` = `fp_arena::bfp_mantissa<B,E,M>`,
+   `compute_typeclass` = float64; `to_json` `{"type": "BlockFloat", b, e, m}` / `from_json`, `__reduce__`,
+   cached factory `block_float(b, e, m)`, `element_typeclass` (`bfpe_*`, ctype `bfp_element<…>`) registered on
+   `dace`. `__call__` raises `TypeError` with a hint (no per-element encode). `register()` adds `"BlockFloat"`
+   to `_DACE_SERIALIZE_TYPES`. `_teach_dace_storage`: `as_compute` checks `StorageOnly`; Fill stays rejected.
+4. **`fp_arena/environments.py`, `fp_arena/extensions.py`**: new `FPArenaBlockFloat` environment (frame + cuda
+   headers); marker `("fp_arena::bfp", "fp_arena::block_float")` in `ENVIRONMENTS` (L37-41); not precise-math.
+5. **`fp_arena/transformations/change_and_propagate_fp_types.py`**: `isinstance(…, StorageFloat)` →
+   `StorageOnly` at L58, L83-86, L475, L1418, L1463. `_cast_tasklet` keeps a one-argument placeholder form for
+   BFP (the lowering must replace it; leftovers are a C++ compile error). At the end of
+   `change_and_propagate_fp_types`, after interface preservation (L1645): if any array at any level has a
+   `BlockFloat` dtype, call `lower_block_floats(sdfg, on_illegal)`. Add `on_illegal` to the signature.
+6. **`fp_arena/transformations/block_float.py`** (new, core):
+   - `legality(...)`, `_contiguous_dim(desc)`.
+   - `_add_exponent_arrays`: for every BFP descriptor at every level add `<name>_bexp` (uint; transient flag
+     copied).
+   - `_thread_nested_boundaries`: for each NestedSDFG edge carrying a BFP class member, add an inner
+     `<conn>_bexp` connector + descriptor; shape/strides follow the outer subset on the contiguous dim (full →
+     `int_ceil`; collapsed → same). Inner dims matched by stride.
+   - `_lower_decodes`: every cast tasklet whose `_in` reads BFP data gets the `_exp` path and code
+     `_out = dace.<orig>(dace.bfpe_…(_in, _exp))` — covers `_cast_before` sites, `_insert_edge_casts` read
+     sites, `copy_out` `cast_map_*`, `cast_copy_map_*`.
+   - `_lower_encodes`: classify W0/W1/W3 and rewrite.
+   - Helpers `_add_block_encode_map(state, src, dst, dst_bexp, hull)`, `_add_block_decode_map`; the encode body
+     is a CPP tasklet calling `block_float<…>::encode_block` on pointer connectors.
+   - `specialize_block_floats_for_target(sdfg, target)`: Phase 3 W2 and warp-cooperative W0, run after offload.
+7. **`fp_arena/search/registry.py`**: `to_typeclass` / `key_of` / `is_storage` accept `b<B>e<E>m<M>`; add
+   `is_block(key)`.
+8. **`fp_arena/search/retarget.py`**: `apply_precision` runs the legality pre-check on BFP pins, applies
+   `on_illegal`, passes it on. `apply_target` calls `specialize_block_floats_for_target` after offload, before
+   `VectorizeGPU`; with `gpu_vectorize` on and BFP arrays present, warn and skip vectorization in Phases 1-2.
+   `_is_fp` already goes through `registry.key_of`.
+9. **`fp_arena/search/config.py`**: `ExperimentConfig.block_float_fallback: str = "raise"`; validate that BFP
+   keys require `storage_only=True`.
+10. **`fp_arena/search/knobs.py`, `fp_arena/search/search.py`**: `_bits` returns fractional
+    `bits_per_element` for block keys; exclude block keys from the constants (L210) and scalars domains; fix
+    `search.py` L602 to use `_bits` (also fixes the existing `e<E>m<M>` scoring).
+11. **`fp_arena/search/timers.py`**: no change if §2's label conventions hold; add a test for them.
+12. **`examples/experiment_storage_formats.py`**: `_format_arg` and keys (L245) accept block keys via the
+    registry. FORMATS rows e.g. `("b32e8m7", "b32e8m7", "e4m3")` (same 8-bit element), `b16e8m7`, `b32e8m3`
+    (MXINT4-like), `b32e8m15`. Add `--bfp-fallback {raise,skip}` (`skip` pins only legal arrays and records
+    skipped ones in the CSV). Optional `--readonly-only`: pin `reads − writes` from `read_and_write_sets()`.
+13. **`fp_arena/__init__.py`**: export `BlockFloat`, `BlockFormat`, `block_float`, `FPArenaBlockFloat`.
+14. **Docs**: README "Types", CHANGELOG.
+
+## 4. Testing
+
+**`tests/test_block_format.py`** (numpy only, fast):
+- key parsing/rejection; layout property grid over B, E, M;
+- brute-force `Fraction` reference for small formats (e.g. `b4e3m3` over value grids, including ties);
+- idempotence `encode(decode(encode(x))) == encode(x)`; canonical `(q, f)` round trip;
+- error bound per element: `|x − Q(x)| ≤ 2^(ê−M+1)/2`, or `< 2^(ê−M+1)` on the clamped block max;
+- all-zero block; inf/NaN saturation; gradual underflow below `ê_min`;
+- tail block with `N % B ≠ 0`; `axis` argument;
+- `b32e8m7` vs. a hand-written OCP-MX MXINT8 formula in the normal range.
+
+**`tests/test_block_float_dace.py`**:
+- C++ codec through tiny SDFGs (pattern of `_codec_sdfg` in `tests/test_storage_float_dace.py` L27): block
+  encode via CPP tasklet, decode via the Python `bfpe` path, bit-exact vs. numpy for several `(B, E, M)`, tail,
+  float32 inputs.
+- Storage-only end to end (copy of `test_storage_only_computes_at_the_original_type`):
+  `C == block_quantize(A) * block_quantize(B)` in fp64, exactly.
+- Nested SDFG with full-range and collapsed passes.
+- Rejections with clear messages: unaligned nested offset, interstate read, WCR, `preserve_interface=False`,
+  a write in Phase 1.
+- Staging (Phase 2): partial interior write equals a numpy model that re-quantizes whole blocks; small heat3d
+  on CPU equals a numpy emulation of per-step block quantization.
+- JSON round trip + pickle; registry round trip; knob ordering; timer classification of the new maps.
+- `gpu` marker: codec on `GPU_Global`; offloaded product SDFG; staging on GPU; W2/W0 warp kernels bit-equal to
+  the CPU path.
+
+**`tests/test_experiment.py`**: small SDFG with `"b32e8m7"` pins through `run_performance` and `run_error`.
+
+**Real kernels**: `examples/experiment_storage_formats.py --problems hdiff cloudsc --formats e4m3 b32e8m7
+b16e8m7 b32e8m3`. Accuracy vs. the CloudSC noise floor (already in the CSV); kernel and `cast_in` time vs. e4m3
+and fp64. heat3d and vadv from Phase 2 on.
+
+**Profiling** (inside the uenv):
+- `ncu`: `dram__bytes_read.sum` for kernels reading pinned arrays should drop ~8× vs. fp64 for M=7 — the check
+  that compression is real.
+- Exponent loads should hit L1/broadcast; int8 loads coalesced (consider vector loads); no local-memory spills.
+- `cuobjdump -sass`: decode should be I2F + multiply.
+- CPU: check decode loops vectorise (`-Rpass=loop-vectorize`).
+- Compare one-thread-per-block encode (Phase 1) vs. warp-cooperative encode (Phase 3) in `cast_in`.
+
+**On the cluster** (see the `cscs-cluster` skill; SIGCHLD workaround required under prgenv-nvfortran):
+
+```bash
+srun --account=g34 --partition=debug -t 30 -J bfp --uenv=prgenv-nvfortran/26.9 --view=nvfort bash -c '
+  eval "$(spack env activate --sh dace)"
+  export LD_LIBRARY_PATH="$(dirname "$(clang++ -print-file-name=libomp.so)")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export MPI4PY_RC_INITIALIZE=0 OPENBLAS_NUM_THREADS=1
+  cd /ritom/scratch/cscs/ggaio/lo_prec_comp/FP-Arena_
+  /ritom/scratch/cscs/ggaio/lo_prec_comp/.venv/bin/python -c "import signal, sys, pytest; signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGCHLD]); sys.exit(pytest.main(sys.argv[1:]))" \
+    tests/test_block_format.py tests/test_block_float_dace.py -m "not gpu"
+' > logs/bfp.log 2>&1
 ```
 
-- **No arithmetic or comparison operators, and only `explicit` conversions out.** `a + b`, or using a storage float
-  where a `double` is expected, then fails to compile. This enforces "convert before computing" in C++ too.
-  `double(x)` / `static_cast<float>(x)`, which the cast tasklets generate, still work. Fallback if DaCe codegen turns
-  out to need an implicit conversion somewhere: make `operator compute_type()` implicit and keep the other one
-  explicit (never both implicit: `__half(x)` and ternaries would become ambiguous).
-- Explicit-only conversions cover the pass's casts **only for `float`/`double` targets**. The casts lower to C++
-  functional casts (`dace.float64(_in)` → `double(_in)`), which consider explicit operators. Non-builtin types such
-  as `dace::half` / `__half` / `fp_arena::float16sr` take `float`/`double` *constructor parameters*; those are
-  copy-initialised and ignore explicit operators. For them the pass emits a two-step cast through the compute type
-  (§4). Decoding to the compute type is exact, so there is still only one rounding.
-- A missed cast anywhere is therefore a compile error, not silent computation in the storage type.
-- `static_assert`s:
-  - `1 <= E <= 10` (E = 11 without inf/NaN has a top binade beyond `DBL_MAX`);
-  - `0 <= M <= 52`;
-  - `total_bits <= 64`;
-  - `sizeof == sizeof(storage_type)`, trivially copyable, standard layout.
-- Known-value `static_assert`s on constants (e.g. bias, max bits) in the header, and a `std::numeric_limits`
-  specialisation (`max`, `lowest`, `min`, `epsilon`), because DaCe seeds reductions from limits.
+Use `normal` for CloudSC experiments; logs go to a git-ignored directory; `test_mpfr` failures there are
+environmental.
 
-### 2.2 Format semantics (v1)
+## 5. Phases
 
-- Value of a pattern with exponent field `f` and mantissa `m`:
-  - `f == 0` → ±0;
-  - otherwise `±(1 + m / 2^M) * 2^(f - bias)`. The all-ones exponent is an ordinary binade.
-- `min_normal = 2^(1 - bias)`, `max = (2 - 2^-M) * 2^((2^E - 1) - bias)`.
-- Encoding rounds to the nearest representable value, ties to even:
-  - `|x| > max` (including inf/NaN inputs, which are not representable) → ±max. Saturation is the cheapest well-defined
-    behaviour: one compare. This is not "overflow handling", just a clamp so the exponent never spills into the sign.
-  - `|x| < min_normal`: nearest of {0, min_normal}. Above `min_normal / 2` → min_normal, otherwise (tie included) → 0.
-    This handles double-subnormal inputs too.
-  - Unsigned (`Signed == false`): negative inputs → 0.
-  - -0.0 encodes to the sign bit set (decodes to -0.0).
+1. **Milestone 1 — read-only arrays, CPU first, then plain GPU.** Order: format + numpy reference → header →
+   typeclass + registry → exponent arrays → decode lowering → W0 `copy_in` encode → `copy_out` decode → nested
+   boundaries (full-range and collapsed only) → legality + `raise`/`skip`. GPU works without special code (the
+   encode map is offloaded as one thread per block). Targets: hdiff and CloudSC with `skip` for written inputs.
+   **Start with a spike**: run the legality report on CloudSC to count read-only inputs and see how its nested
+   SDFGs pass arrays; this decides how much nested-offset work Milestone 1 needs.
+2. **Milestone 2 — general writes via W3 staging, CPU and GPU.** Targets: heat3d, vadv, written CloudSC arrays.
+3. **Milestone 3 — performance.** Warp-cooperative W0 encode on GPU; in-kernel W1 (CPU) and W2 (GPU, incl.
+   range widening) replacing staging where legal; nested SDFGs with unaligned offsets (pass the full exponent
+   row + an offset symbol); vectorization compatibility (decode tasklet inside tile ops).
+4. **Milestone 4 — search integration.** Block keys as ladder rungs with fractional bits; source knobs first,
+   override knobs once writes are efficient; block size as a search dimension or fixed per run.
 
-### 2.3 Algorithm (integer only; correct under fast-math)
+## 6. Risks
 
-There is one core, templated on the source IEEE type (`float` or `double`: bits type, mantissa bits, bias):
+- **Nested SDFG threading in CloudSC**: deeply nested, may pass offset subsets; stride-based inner→outer dim
+  matching is fragile. Highest engineering risk → spike first.
+- **CloudSC custom offload**: `promote_transients_to_gpu` / `mirror_nontransients_to_gpu` must place the new
+  uint8 `_bexp` arrays on the device. Verify early.
+- **Imprecise `int_floor` memlet propagation**: DaCe may over-approximate exponent subsets — correct, but may add
+  copies or block fusion/offload heuristics.
+- **Vectorizer vs. CPP tasklets / custom typeclasses**: BFP disabled under `gpu_vectorize` until Milestone 3.
+- **Staging cost for written arrays**: an extra fp64 pass, so BFP on written arrays is slower than fp64 until
+  W1/W2 exist; reported numbers must say so. Repeated re-quantization of partial blocks in time loops is a
+  semantic change worth surfacing.
+- **Warp-cooperative code** depends on DaCe's thread-index mapping (last param → x, offset by range start) and
+  on no bounds guard. Both checked at specialisation time; fall back to staging otherwise.
 
-1. `a = |bits(x)|`. Positive IEEE floats are ordered like their bit patterns, so range checks are integer compares
-   against precomputed constants `max_bits`, `min_normal_bits` and `half_min_bits` (all exact in the source type).
-2. If `a > max_bits` → max pattern. If `a < min_normal_bits` → `a > half_min_bits ? min_normal pattern : 0`.
-3. Otherwise `r = a - ((src_bias - bias) << src_M)` (re-biased), `shift = src_M - M`, `q = r >> shift`.
-   Round to nearest even on the dropped bits; the carry propagates into the exponent naturally. No overflow is
-   possible, since `x <= max`. `shift == 0` (M = 52) skips the rounding step.
-4. OR in the sign bit if `Signed`.
+## 7. Open questions
 
-Decode builds the target IEEE bits directly: `f == 0` → ±0, otherwise
-`((f - bias + dst_bias) << dst_M) | (m << (dst_M - M))`. Always normal in the compute type; for `operator float` on a
-double-compute format: `(float)to_double()`.
-
-There are no NaN checks via `x != x` and no float compares, so the encoder stays exact under DaCe's default flags and
-`-ffast-math`. Bit reinterpretation uses `memcpy` (the same helpers as `stochastic_rounding.h`), so it works on host and
-device.
-
-### 2.4 Compute type rule
-
-`float` iff `M <= 23` and `max exponent <= 127` and `1 - bias >= -126`, else `double`. The same rule gives
-`StorageFloat.compute_typeclass` on the Python side (§3.2), so C++ and DaCe agree. Note: without inf/NaN, `E = 8`
-reaches `2^128`, so e.g. `sfloat_e8m7` decodes through `double`. This matters little for storage-only, because the
-cast goes straight to the original compute type (`double(x)` / `static_cast<float>(x)`).
-
-## 3. Python bindings
-
-### 3.1 Options considered
-
-| Option | Verdict |
-|---|---|
-| Pre-instantiated named formats as a pybind11/nanobind extension | No (v1): first compiled extension of the project (per-platform wheels, CI, release script); its only gain is host speed. Named presets are provided at the typeclass level instead. |
-| Full (E, M) grid + factory | No: hundreds of instantiations for nothing DaCe does not already give. |
-| Runtime JIT (cppyy / build-on-demand) | Use DaCe as the JIT: the typeclass factory makes any (E, M) a DaCe type, and DaCe compiles and caches it. Tests run the real C++ through a small cast SDFG. |
-| C++ variant with runtime E/M | Not exposed. The C++ core takes its parameters as compile-time constants; a runtime variant would only matter for a compiled extension. |
-| Pure numpy encode/decode on uint arrays | **Yes**, the host-side API and the reference the C++ is tested against. |
-| numpy custom dtype (legacy / NEP 42) | No (v1): needs a C extension and would not plug into DaCe's typeclass system. Use uint arrays plus a format object. |
-
-### 3.2 What gets built
-
-1. **`fp_arena/storage.py`** (numpy only):
-   - A frozen `StorageFormat(e, m, signed=True)` with derived `total_bits`, `bias`, `storage_dtype`, `compute_dtype`,
-     `max`, `min_normal`, `eps`, `ctype`, `name` (`sfloat_e5m2`, unsigned `sfloat_e5m2u`) and `key` (`e5m2` / `e5m2u`).
-     Includes `StorageFormat.parse(key)`.
-   - `encode(x, fmt) -> uint ndarray`, `decode(bits, fmt, dtype=None) -> ndarray`, `quantize(x, fmt)`.
-   - Vectorised with the same integer algorithm as §2.3, but written independently.
-2. **`StorageFloat(typeclass)` in `fp_arena/dtypes.py`**, modelled on `mpfr`:
-   - `type` = numpy uint, `bytes`;
-   - `ctype` = `fp_arena::storage_float<E, M>` (`, false` appended only when unsigned);
-   - `to_string()` = `sfloat_e5m2`, set on `dace` and `dace.dtypes`;
-   - `as_ctypes()` → c_uintN, `as_numpy_dtype()` → uint dtype;
-   - `to_json` → `{"type": "StorageFloat", "e", "m", "signed"}` plus `from_json`, registered in
-     `dace.serialize._DACE_SERIALIZE_TYPES`;
-   - `__reduce__` → factory (pickling to search workers);
-   - `__call__` → encoded numpy uint scalar;
-   - `format` (the `StorageFormat`) and `compute_typeclass` properties. `compute_typeclass` is **derived** from
-     (E, M) by the rule in §2.4, not set by the user. A user-set compute dtype would have to become part of the type's
-     identity: equality, hashing, the `dace.<name>` attribute, JSON and the factory cache are all keyed on the ctype
-     and name, so it would need an extra template parameter and a name suffix (e.g. `sfloat_e5m2_f64`).
-     `compute_typeclass` is the single answer to "what does this become when used"; it serves `result_type_of`, the
-     general rule in `_promote`, and the intermediate type of the two-step casts. It does **not** override
-     storage-only semantics: a float32 program still computes in float32 (`float(x)`), as the pass docstring and
-     `test_storage_only_computes_at_the_original_type` require;
-   - a cached factory `fp_arena.storage_float(e, m, signed=True)`, so equal formats are the same object;
-   - presets exported from `fp_arena`: `sfloat_e5m2`, `sfloat_e4m3`, `sfloat_e3m4`, `sfloat_e5m10`, `sfloat_e8m7`,
-     `sfloat_e8m10`, `sfloat_e8m23`. Any other format comes from the factory.
-3. **`_teach_dace_storage()`** next to `_teach_dace_mpfr`:
-   - `result_type_of` treats a `StorageFloat` as its compute typeclass. **Required, not optional**: unpatched, the uint
-     backing makes DaCe infer integer arithmetic (`sfloat_e5m2` with int32 → int32), which feeds interstate symbol
-     inference and tasklet type inference. It must compose with the existing mpfr wrapper;
-   - `fill.common.numpy_scalar` returns the **quantized value as float64**, so `cpp_literal` / `python_literal` emit a
-     double literal (the constructor encodes it) and a zero fill stays a `memset(0)`. Known edge case:
-     `byte_pattern` sees the double's bytes, so a non-zero quantized value whose 8 bytes are all equal would be
-     memset wrongly. This needs `M >= ~50`; document it. The pass rejects library nodes on retyped data
-     (`_check_storage_only`), so this path is only reached on SDFGs whose Fill nodes are expanded first.
-
-## 4. Integration
-
-- **`environments.py`**: a new `FPArenaStorage` environment with `fp_arena/storage_float.h` for `frame` and `cuda`.
-- **`extensions.py`**:
-  - add `(FPArenaStorage, ("fp_arena::storage_float",))`;
-  - make the `FPArenaSR` markers SR-specific (`fp_arena::float16sr`, `float32sr`, `float64sr`) so storage-float SDFGs
-    do not pull in the SR headers;
-  - only SR/mpfr trigger `precise_math()`. The encoder does not need precise math, so storage-only performance runs
-    keep the default flags and stay comparable with the baseline.
-- **`transformations/change_and_propagate_fp_types.py`**:
-  - `_is_fp` accepts `StorageFloat`;
-  - in the pin validation, a `StorageFloat` pin with `storage_only=False` raises
-    `ValueError("... is a storage-only type; pass storage_only=True")`;
-  - `_promote`: a **general rule before the table lookup**: a `StorageFloat` operand is replaced by its
-    `compute_typeclass` (both operands). It lives in code, not in `DEFAULT_PROMOTION_RULES` (a table cannot hold a
-    parametric type), so it also works with a user-supplied `promotion_rules` dict. In the normal storage-only flow
-    `_promote` never sees a storage float (joins use the original types, `_infer_types` is skipped); the rule covers
-    the side doors below;
-  - `_input_join` / `_homogenize_tasklet_dtypes`: today a failed join is swallowed and the tasklet is skipped with no
-    casts. In storage-only mode, if the tasklet touches a retyped container, **raise** instead (e.g. a user rules
-    dict missing a pair);
-  - `_cast_tasklet`: when one side is a `StorageFloat` and the other is not `float`/`double` (fp16, SR types), emit a
-    two-step cast through the compute type: `dace.float16(dace.float64(_in))`, `dace.sfloat_e5m2(dace.float64(_in))`;
-  - `_cast_symbol_definitions`: it runs before the arrays are retyped, so `s = A[i]` on an interstate edge gets no
-    cast. Run it after the retype, or always wrap definitions that read a `StorageFloat` array in the declared type;
-  - `_check_storage_only` also rejects, when they read or write a retyped container: interstate conditions (incl.
-    loop conditions), NestedSDFG symbol mappings, and WCR memlets (a WCR would compute in the storage type). Fill and
-    other library nodes are already rejected;
-  - reject a `StorageFloat` as `constant_type` with a clear message (constants and symbols would otherwise become
-    storage floats used in arithmetic).
-- **`search/knobs.py`**: `_BITS` only knows `fp16/fp32/fp64` and raises `KeyError` for other ladder rungs. Give
-  storage keys an ordering (by total bits), and keep storage keys out of the constants-knob domain. The `__scalars__`
-  knob may still use them (pinned scalar temporaries are valid storage-only pins).
-- **`search/registry.py`**: keys `e<E>m<M>[u]` via `StorageFormat.parse`, and the inverse in `key_of`. An experiment
-  using such a key without `storage_only=True` fails early with the same message (checked in `retarget` /
-  `ExperimentConfig` validation).
-- **`fp_arena/__init__.py`**: exports (`StorageFloat`, `StorageFormat`, `storage_float`, presets, `FPArenaStorage`).
-- **`pyproject.toml`**: `ml_dtypes` in the `testing` extra (comparison only, never needed at run time).
-
-## 5. Tests
-
-1. **`tests/test_storage_format.py`** (pure numpy, fast):
-   - decode of every pattern for all formats with ≤ 16 bits, checked against first principles;
-   - `encode(decode(b)) == b` for all patterns (with -0 kept);
-   - monotonicity of decode over non-negative patterns;
-   - encode test set per format: every representable value, exact midpoints (tie-to-even parity), midpoints ± 1
-     double ulp, the saturation and min-normal/2 boundaries, ±0, ±inf, NaN, double subnormals, and 10^5 random
-     doubles;
-   - in-range values compared with `ml_dtypes` (`float8_e5m2`, `float8_e4m3`, `float8_e3m4`, `bfloat16` from float32
-     inputs) and `numpy.float16`. Only where the semantics agree: normal range, away from their inf/NaN/subnormal
-     patterns;
-   - a property grid over E 1..10, M 0..52 (sampled): `max`, `eps`, the compute-type rule, storage dtype size;
-   - invalid formats rejected.
-2. **`tests/test_storage_float_dace.py`** (the real C++ through DaCe):
-   - a cast SDFG (pattern of `_cast_sdfg`) double → sfloat (raw uint output) and sfloat → double, compared bit for
-     bit with `fp_arena.storage` on all patterns plus the encode set. Formats: e5m2, e4m3, e5m10, e8m7, e8m23, e3m4u,
-     a 64-bit-storage one (e10m40), one with M = 52, and E = 1. The float-input path is checked too;
-   - a spike-level check that the comma ctype (`storage_float<5, 2>`) survives codegen; if not, switch to a
-     comma-free alias;
-   - storage-only end to end (copy of `test_storage_only_computes_at_the_original_type` with `sfloat_e5m2`):
-     `C == decode(encode(A)) * decode(encode(B))` exactly, computed in fp64;
-   - more storage-only cases: a tasklet mixing a storage float with fp64 scalars, symbols and literals (copy of
-     `test_mixed_storage_inputs_compute_in_fp64`); an fp16 original pinned to a storage float (two-step cast); a
-     nested SDFG plus a view; an interstate `s = A[i]`; an interstate condition reading a retyped array (rejected); a
-     custom `promotion_rules` dict missing pairs (raises, not a compile error); `constant_type=sfloat` (rejected); an
-     integer → storage tasklet `out = i` with an int64 source;
-   - `storage_only=False` raises; SDFG JSON round-trip; pickling; registry key round-trip; `ExperimentConfig` with
-     `"e4m3"` keys; Fill with a non-zero value (library nodes expanded first); fast-math not stripped for storage-only SDFGs;
-   - a tiny C++ check that `a + b` on two storage floats does not compile (via a `requires`/SFINAE `static_assert` in
-     the header test, not a failing build).
-3. **GPU** (`gpu` marker): the cast SDFG on `GPU_Global`, matching the host.
-
-## 6. Order of work
-
-1. Spike: a minimal header (RNE only) and typeclass through `_cast_sdfg` and storage-only retyping. Confirms comma
-   ctypes, the `dace.<name>(x)` lowering, and explicit-only conversions with DaCe codegen.
-2. `fp_arena/storage.py` and its tests (the reference).
-3. `storage_float.h` in full.
-4. `dtypes.py` (typeclass, factory, presets, registration, DaCe patches), `environments.py`, `extensions.py`.
-5. `change_and_propagate_fp_types.py` (storage-only requirement, `_promote` rule, raise on failed joins, two-step
-   casts, symbol definitions, extra rejections), `search/registry.py`, `search/knobs.py`, experiment validation.
-6. DaCe tests, GPU test, `pyproject.toml`.
-7. README "Types" entry, CHANGELOG "Added", `examples/storage_formats.py` (an (E, M) sweep with
-   `storage_only=True`).
-
-## 7. Still open (defaults in brackets)
-
-1. Out-of-range inputs saturate to ±max, inf/NaN inputs map to ±max [yes].
-2. Underflow rounds to the nearest of {0, min_normal} rather than truncating to 0 [nearest].
-3. Explicit-only conversions out (arithmetic on storage floats is a compile error) [yes, unless DaCe codegen needs an
-   implicit one].
-4. Storage-only SDFGs keep DaCe's default (fast-math) flags [yes].
-5. Unsigned suffix: `sfloat_e5m2u` / key `e5m2u` [yes].
-6. Preset list (§3.2) [as listed].
-7. Promotion target of a storage-float operand: its derived compute dtype [yes], or always fp64 (reviewer's
-   wording). In storage-only mode the original types decide the compute type anyway, so this mainly affects DaCe type
-   inference and the intermediate type of the two-step casts.
+1. Meaning of `M`: magnitude bits (element = M+1 bits, `b32e8m7` = MXINT8; proposed) or fraction bits after
+   the leading bit (closer to `e<E>m<M>`)?
+2. Block max rounding up to `2^M`: clamp (MX; proposed) or bump the exponent?
+3. NaN/inf: saturate like StorageFloat (proposed) or reserve the all-ones exponent as a NaN block (E8M0)? Is
+   losing −0 acceptable?
+4. Shared exponent: `floor(log2 amax)` (MX) or a variant that avoids the clamp?
+5. Partial-block writes re-quantize unwritten lanes: acceptable as v1 semantics?
+6. Written arrays in v1: staging, or just `skip` / fall back to a StorageFloat in experiments?
+7. Block size fixed per run or a search dimension? Is 2D tiling ever wanted?
+8. Is vectorization compatibility needed early? (The storage experiment disables it by default.)
+9. Minifloat elements with a shared scale (MXFP8/MXFP4, e.g. `b32e8:e4m3`) later? The design allows it: the
+   element codec becomes `storage_float<e,m>` scaled by the block exponent.
+10. Default `on_illegal`: `raise` (library) vs. `skip` (experiment script)?
